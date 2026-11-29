@@ -44,7 +44,7 @@ export class AlertSeriesQuery extends AlertFilterQuery {
   @ApiPropertyOptional({
     enum: SERIES_BUCKETS,
     default: '1d',
-    description: `Bucket size (at most ${MAX_SERIES_BUCKETS} buckets per request)`,
+    description: `Bucket size (at most ${MAX_SERIES_BUCKETS} buckets per request, counted after clipping the first and last to the range; more: \`400 VALIDATION_FAILED\`)`,
   })
   @IsOptional()
   @IsIn(SERIES_BUCKETS)
@@ -80,15 +80,29 @@ export class AlertSeriesQuery extends AlertFilterQuery {
   readonly tz: string = 'UTC';
 }
 
-/** One bucket of a series. */
+/**
+ * One bucket of a series: a local hour or day, the first and last clipped to
+ * the requested range, so its counts cover exactly `from`–`to`.
+ */
 export class AlertSeriesBucketDto {
-  @ApiProperty({ format: 'date-time', description: 'Start (inclusive)' })
+  @ApiProperty({
+    format: 'date-time',
+    description:
+      'Start (inclusive): the local hour or day start; the request `from` for the first bucket',
+  })
   readonly from: string;
 
-  @ApiProperty({ format: 'date-time', description: 'End (exclusive)' })
+  @ApiProperty({
+    format: 'date-time',
+    description:
+      'End (exclusive): the next bucket start; the request `to` (inclusive, like the filter) for the last bucket',
+  })
   readonly to: string;
 
-  @ApiProperty({ minimum: 0 })
+  @ApiProperty({
+    minimum: 0,
+    description: 'Alerts whose first occurrence is in `from`–`to`',
+  })
   readonly total: number;
 
   @ApiProperty({

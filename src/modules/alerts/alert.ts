@@ -156,10 +156,20 @@ export function toRealtimeAlert(alert: InboxAlert): RealtimeAlert {
   };
 }
 
+/** The vessel and the related vessel of an alert (whose owners may read it). */
+export function alertMmsis(
+  alert: Pick<InboxAlert, 'mmsi' | 'relatedMmsi'>,
+): number[] {
+  return alert.relatedMmsi === null
+    ? [alert.mmsi]
+    : [alert.mmsi, alert.relatedMmsi];
+}
+
 /**
  * Rooms an alert is pushed to (spec §9): `authority` and the organization
- * rooms of the owners of its vessel and related vessel — the same principals
- * that may read it over REST (spec §8.5).
+ * rooms of the current owners of its vessel and related vessel (the live
+ * `FLEET` projection, never `alerts.org_id`, the owner at ingest time) —
+ * the same principals that may read it over REST (spec §8.5).
  */
 export function alertRooms(ownerOrgIds: Iterable<string | null>): string[] {
   const rooms = new Set<string>([AUTHORITY_ROOM]);

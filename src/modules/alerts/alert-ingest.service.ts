@@ -25,6 +25,7 @@ import type { DeliveryReason } from '../deliveries/delivery.js';
 import { AlertBroadcaster } from '../realtime/alert-broadcaster.js';
 import { VesselsRepository } from '../vessels/vessels.repository.js';
 import {
+  alertMmsis,
   alertRooms,
   type InboxAlert,
   newInboxAlert,
@@ -237,7 +238,7 @@ export class AlertIngestService {
     const alert = envelope.data;
     const tx = transactionDatabase(client);
     await lockDedupKey(client, alert.dedupKey);
-    const owners = await this.vessels.ownersOf(mmsisOf(alert), tx);
+    const owners = await this.vessels.ownersOf(alertMmsis(alert), tx);
     const vesselOrgId = owners.get(alert.mmsi)?.orgId ?? null;
     const relatedVesselOrgId =
       alert.relatedMmsi === null
@@ -357,7 +358,8 @@ export class AlertIngestService {
         tx,
         resolution.dedupKey,
       );
-      if (attempt === 1) await this.awaitRaise(tx, envelope, existing, delivery);
+      if (attempt === 1)
+        await this.awaitRaise(tx, envelope, existing, delivery);
       if (existing === undefined)
         return { outcome: 'not_found', alertId: null };
       const decision = resolveByDetector(existing, resolvedAt);
@@ -381,7 +383,7 @@ export class AlertIngestService {
         },
       );
       if (resolved !== undefined) {
-        const owners = await this.vessels.ownersOf(mmsisOf(resolved), tx);
+        const owners = await this.vessels.ownersOf(alertMmsis(resolved), tx);
         return {
           outcome: 'resolved',
           alert: resolved,
@@ -400,11 +402,13 @@ export class AlertIngestService {
 
   /**
    * Fails a resolution whose raise is not stored yet with a
-   * `RetryableError` (nak with the consumer's backoff), so it is applied
-   * after the raise: the raise was nak'd and is redelivered after it, or
-   * another instance is storing it (it holds or waits for the key's lock
-   * and has not committed). On the last delivery the resolution goes ahead
-   * instead of being dead-lettered (a raise stored after it stays open).
+   * `RetryableError` (nak with the consumer's backoff, about 4 minutes over
+   * the default 10 deliveries), so it is applied after the raise: the raise
+   * was nak'd and is redelivered after it, or another instance is storing
+   * it (it holds or waits for the key's lock and has not committed). On the
+   * last delivery the resolution goes ahead instead of being dead-lettered:
+   * it is applied to the inbox as it is (a raise stored after that opens an
+   * alert that stays open).
    */
   private async awaitRaise(
     tx: Executor,
@@ -413,8 +417,13 @@ export class AlertIngestService {
     delivery: ResolutionDelivery,
   ): Promise<void> {
     const { alertId, dedupKey } = envelope.data;
-    if (await this.alerts.raiseStored(tx, ALERTS_CONSUMER, alertId, unresolved))
-      return;
+    const stored = await this.alerts.raiseStored(
+      tx,
+      ALERTS_CONSUMER,
+      alertId,
+      unresolved,
+    );
+    if (stored) return;
     if (delivery.deliveryCount < delivery.maxDeliver) {
       throw new RetryableError(
         `Raise ${alertId} of ${dedupKey} is not stored yet; resolution ${envelope.id} waits for it`,
@@ -427,7 +436,7 @@ export class AlertIngestService {
         resolutionId: envelope.id,
         deliveryCount: delivery.deliveryCount,
       },
-      'Applying an alert resolution whose raise was never stored (a later raise stays open)',
+      'Applying an alert resolution whose raise is not stored after its retries (a raise stored later stays open)',
     );
   }
 
@@ -471,11 +480,4 @@ export class AlertIngestService {
       this.logger.warn({ err: error, alertId: alert.id }, 'Alert push failed');
     }
   }
-}
-
-/** The vessel and the related vessel of an alert. */
-function mmsisOf(alert: Pick<AlertRaisedV1, 'mmsi' | 'relatedMmsi'>): number[] {
-  return alert.relatedMmsi === null
-    ? [alert.mmsi]
-    : [alert.mmsi, alert.relatedMmsi];
 }

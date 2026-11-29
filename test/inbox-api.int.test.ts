@@ -3,6 +3,7 @@ import { newId } from '@darmawanweb/ais-its-contracts/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as z from 'zod';
 
+import { AlertsRepository } from '../src/modules/alerts/alerts.repository.js';
 import {
   alertRaised,
   raiseAlert,
@@ -219,6 +220,92 @@ describe('alert inbox API (web app gaps)', () => {
     }
   });
 
+  it('marks exactly the alerts of ids read, without moving the read mark', async () => {
+    const user = { roles: ['viewer'] as Role[], orgId: orgA, userId: newId() };
+    const unreadCount = async () =>
+      UnreadSchema.parse(
+        (await call('GET', '/alerts/unread-count', user)).json(),
+      );
+    const keys = ['shown-1', 'shown-2', 'not-shown'].map(
+      (name) => `ews:${vesselA}:ids-${name}`,
+    );
+    const raised = [];
+    for (const dedupKey of keys) {
+      const alert = alertRaised(vesselA, { dedupKey });
+      await raiseAlert(service, alert);
+      await storedAlert(service, dedupKey);
+      raised.push(alert);
+    }
+    const [shown1, shown2, notShown] = raised;
+    if (shown1 === undefined || shown2 === undefined || notShown === undefined)
+      throw new Error('three alerts expected');
+    const before = await unreadCount();
+    expect(before.readUpTo).toBeNull();
+
+    // The bell shows two of them; an alert of another tenant is skipped.
+    const otherTenant = alertRaised(vesselB, {
+      dedupKey: `ews:${vesselB}:ids-other-tenant`,
+    });
+    await raiseAlert(service, otherTenant);
+    await storedAlert(service, otherTenant.dedupKey);
+    const read = await call('POST', '/alerts/read', user, {
+      payload: { ids: [shown1.id, shown2.id, shown2.id, otherTenant.id] },
+    });
+    expect(read.statusCode, read.body).toBe(200);
+    expect(UnreadSchema.parse(read.json())).toEqual({
+      unread: before.unread - 2,
+      readUpTo: null,
+    });
+    // Per user: a colleague still has them unread.
+    expect(
+      UnreadSchema.parse(
+        (
+          await call('GET', '/alerts/unread-count', {
+            ...user,
+            userId: newId(),
+          })
+        ).json(),
+      ).unread,
+    ).toBe(before.unread);
+
+    // A merge into a shown alert makes it unread again.
+    await raiseAlert(
+      service,
+      alertRaised(vesselA, { dedupKey: shown1.dedupKey, severity: 'critical' }),
+    );
+    await storedAlert(service, shown1.dedupKey, (row) => row.occurrences === 2);
+    expect((await unreadCount()).unread).toBe(before.unread - 1);
+
+    // Once the read mark passed them, the rows are pruned and nothing changes.
+    const marked = await call('POST', '/alerts/read', user, { payload: {} });
+    expect(UnreadSchema.parse(marked.json()).unread).toBe(0);
+    const { rowCount: kept } = await service.pool.query(
+      'SELECT 1 FROM alert_reads WHERE user_id = $1',
+      [user.userId],
+    );
+    expect(kept).toBe(2);
+    await service.app.get(AlertsRepository).pruneAlertReads(new Date(0));
+    const { rowCount: left } = await service.pool.query(
+      'SELECT 1 FROM alert_reads WHERE user_id = $1',
+      [user.userId],
+    );
+    expect(left).toBe(0);
+    expect((await unreadCount()).unread).toBe(0);
+
+    for (const payload of [
+      { ids: [] },
+      { ids: ['not-a-uuid'] },
+      { ids: Array.from({ length: 101 }, () => newId()) },
+      { ids: [shown1.id], upTo: new Date().toISOString() },
+    ]) {
+      const invalid = await call('POST', '/alerts/read', user, { payload });
+      expect(invalid.statusCode, JSON.stringify(payload)).toBe(400);
+      expect(ProblemSchema.parse(invalid.json()).code).toBe(
+        'VALIDATION_FAILED',
+      );
+    }
+  });
+
   it('counts alerts per local day by severity with empty buckets', async () => {
     const day = Date.UTC(2026, 9, 10, 17, 30); // 00:30 WIB on 11 October
     for (const [offset, severity] of [
@@ -284,6 +371,85 @@ describe('alert inbox API (web app gaps)', () => {
         orgId: orgA,
       });
       expect(bad.statusCode, query).toBe(400);
+    }
+  });
+
+  it('clips the first and last series bucket to the range and caps the clipped bucket count', async () => {
+    const vessel = uniqueMmsi();
+    await registerVessel(service, { mmsi: vessel, orgId: orgA });
+    for (const occurredAt of [
+      '2026-10-20T10:10:00.000Z',
+      '2026-10-20T10:40:00.000Z',
+      '2026-10-20T11:20:00.000Z',
+      '2026-10-20T11:30:00.000Z',
+      '2026-10-20T12:00:00.000Z',
+    ]) {
+      const alert = alertRaised(vessel, {
+        dedupKey: `ews:${vessel}:clip:${newId()}`,
+        occurredAt,
+      });
+      await raiseAlert(service, alert);
+      await storedAlert(service, alert.dedupKey);
+    }
+    const authority = { roles: ['authority'] as Role[] };
+    const series = async (range: string) => {
+      const response = await call(
+        'GET',
+        `/alerts/stats/series?bucket=1h&${range}&mmsi=${vessel}`,
+        authority,
+      );
+      expect(response.statusCode, response.body).toBe(200);
+      return SeriesSchema.parse(response.json()).buckets.map((bucket) => [
+        bucket.from,
+        bucket.to,
+        bucket.total,
+      ]);
+    };
+
+    // The labels match the counts: [10:30, 11:00) has the alert of 10:40, not
+    // the one of 10:10, and the last bucket ends at `to`, inclusive.
+    expect(
+      await series('from=2026-10-20T10:30:00Z&to=2026-10-20T11:30:00Z'),
+    ).toEqual([
+      ['2026-10-20T10:30:00.000Z', '2026-10-20T11:00:00.000Z', 1],
+      ['2026-10-20T11:00:00.000Z', '2026-10-20T11:30:00.000Z', 2],
+    ]);
+    // `to` at a bucket start: the alert at that instant ends the bucket before.
+    const whole = await series(
+      'from=2026-10-20T10:00:00Z&to=2026-10-20T12:00:00Z',
+    );
+    expect(whole).toEqual([
+      ['2026-10-20T10:00:00.000Z', '2026-10-20T11:00:00.000Z', 2],
+      ['2026-10-20T11:00:00.000Z', '2026-10-20T12:00:00.000Z', 3],
+    ]);
+    // The totals are the alerts GET /alerts lists with the same filters.
+    const listed = await call(
+      'GET',
+      `/alerts?from=2026-10-20T10:00:00Z&to=2026-10-20T12:00:00Z&mmsi=${vessel}`,
+      authority,
+    );
+    expect(listed.json<{ data: unknown[] }>().data).toHaveLength(5);
+
+    // The cap counts the buckets returned: 999.75 h starting at :30 span 1001
+    // buckets (refused), 1000 whole hours 1000 (the instant `to` folded).
+    const tooMany = await call(
+      'GET',
+      '/alerts/stats/series?bucket=1h&from=2026-01-01T00:30:00Z&to=2026-02-11T16:15:00Z',
+      authority,
+    );
+    expect(tooMany.statusCode, tooMany.body).toBe(400);
+    expect(ProblemSchema.parse(tooMany.json()).code).toBe('VALIDATION_FAILED');
+    for (const range of [
+      'from=2026-01-01T00:00:00Z&to=2026-02-11T16:00:00Z',
+      'from=2026-01-01T00:30:00Z&to=2026-02-11T16:00:00Z',
+    ]) {
+      const response = await call(
+        'GET',
+        `/alerts/stats/series?bucket=1h&${range}`,
+        authority,
+      );
+      expect(response.statusCode, response.body).toBe(200);
+      expect(SeriesSchema.parse(response.json()).buckets).toHaveLength(1_000);
     }
   });
 

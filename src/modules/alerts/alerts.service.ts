@@ -26,6 +26,7 @@ import { VesselsRepository } from '../vessels/vessels.repository.js';
 import {
   type AlertCursor,
   type AlertFilter,
+  alertMmsis,
   alertRooms,
   alertScopeOf,
   type AlertSummary,
@@ -33,8 +34,10 @@ import {
   toRealtimeAlert,
 } from './alert.js';
 import { exportHeader, exportRow } from './alert-export.js';
+import { assembleSeries } from './alert-series.js';
 import {
   type AlertOccurrenceRow,
+  type AlertReader,
   AlertsRepository,
   type OccurrenceCursor,
 } from './alerts.repository.js';
@@ -48,7 +51,7 @@ import type { SeriesGroupBy } from './alerts.repository.js';
 /** Rows per page of the CSV export query. */
 const EXPORT_PAGE_SIZE = 1_000;
 
-/** Length of a series bucket, ms (local days are 23–25 h; the bucket cap is approximate there). */
+/** Nominal length of a series bucket, ms (local days are 23–25 h where the zone shifts its clock). */
 const BUCKET_MS: Record<SeriesBucket, number> = {
   '1h': 3_600_000,
   '1d': 86_400_000,
@@ -149,12 +152,14 @@ export class AlertsService {
   async unread(
     principal: Principal,
   ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
     const readUpTo = await this.alerts.findReadMark(
-      principal.id,
-      principal.orgId,
+      reader.userId,
+      reader.orgId,
     );
     const unread = await this.alerts.countUnread(
       alertScopeOf(principal),
+      reader,
       readUpTo,
     );
     return { unread, readUpTo };
@@ -169,24 +174,48 @@ export class AlertsService {
     principal: Principal,
     now: Date = new Date(),
   ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
     const until = upTo === undefined || upTo > now ? now : upTo;
     const readUpTo = await this.alerts.advanceReadMark(
-      principal.id,
-      principal.orgId,
+      reader.userId,
+      reader.orgId,
       until,
     );
     const unread = await this.alerts.countUnread(
       alertScopeOf(principal),
+      reader,
       readUpTo,
     );
     return { unread, readUpTo };
   }
 
   /**
+   * Marks exactly the alerts of `ids` read for the principal in its active
+   * organization (those it can see; others are skipped), without moving its
+   * read mark. A later merge or reopen makes such an alert unread again.
+   */
+  async markAlertsRead(
+    ids: readonly string[],
+    principal: Principal,
+  ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
+    const scope = alertScopeOf(principal);
+    await this.alerts.markAlertsRead(reader, scope, ids);
+    const readUpTo = await this.alerts.findReadMark(
+      reader.userId,
+      reader.orgId,
+    );
+    const unread = await this.alerts.countUnread(scope, reader, readUpTo);
+    return { unread, readUpTo };
+  }
+
+  /**
    * Visible alerts per bucket of their first occurrence and `groupBy` value,
-   * every bucket from the one containing `from` to the one containing `to`.
+   * every local hour or day from the one containing `from` to the one
+   * containing `to`, the first and last clipped to the range
+   * ({@link assembleSeries}).
    *
-   * @throws {ValidationFailedError} for an unknown time zone or more than {@link MAX_SERIES_BUCKETS} buckets
+   * @throws {ValidationFailedError} for an unknown time zone or more than {@link MAX_SERIES_BUCKETS} buckets (counted after clipping)
    */
   async series(
     input: AlertSeriesInput,
@@ -215,17 +244,13 @@ export class AlertsService {
         },
       ]);
     }
+    // Bounds the query's grid: a longer range never fits in the bucket cap
+    // (not even with 25-hour days); the exact count is checked below.
     if (
-      (to.getTime() - from.getTime()) / BUCKET_MS[input.bucket] >=
-      MAX_SERIES_BUCKETS
+      to.getTime() - from.getTime() >
+      (MAX_SERIES_BUCKETS + 1) * BUCKET_MS[input.bucket]
     ) {
-      throw new ValidationFailedError([
-        {
-          field: 'from',
-          message: `At most ${MAX_SERIES_BUCKETS} buckets of ${input.bucket} per request`,
-          code: 'maxBuckets',
-        },
-      ]);
+      throw tooManyBuckets(input.bucket);
     }
     const rows = await this.alerts.series(
       { ...input.filter, from },
@@ -236,27 +261,8 @@ export class AlertsService {
     );
     const keys = new Set<string>(registryKeys(input.groupBy));
     for (const row of rows) if (row.key !== null) keys.add(row.key);
-    const buckets = new Map<
-      number,
-      { from: Date; to: Date; total: number; counts: Record<string, number> }
-    >();
-    for (const row of rows) {
-      const start = row.bucketFrom.getTime();
-      let bucket = buckets.get(start);
-      if (bucket === undefined) {
-        bucket = {
-          from: row.bucketFrom,
-          to: row.bucketTo,
-          total: 0,
-          counts: Object.fromEntries([...keys].map((key) => [key, 0])),
-        };
-        buckets.set(start, bucket);
-      }
-      if (row.key !== null) {
-        bucket.counts[row.key] = (bucket.counts[row.key] ?? 0) + row.count;
-        bucket.total += row.count;
-      }
-    }
+    const buckets = assembleSeries(rows, [...keys], from, to);
+    if (buckets.length > MAX_SERIES_BUCKETS) throw tooManyBuckets(input.bucket);
     return {
       from,
       to,
@@ -264,7 +270,7 @@ export class AlertsService {
       groupBy: input.groupBy,
       timeZone,
       keys: [...keys],
-      buckets: [...buckets.values()],
+      buckets,
     };
   }
 
@@ -376,23 +382,18 @@ export class AlertsService {
         targetId: alert.id,
         orgId: alert.orgId,
         meta: { type: alert.type, mmsi: alert.mmsi, status: alert.status },
+        labels: { targetLabel: alert.title },
       },
       principal,
       request,
     );
     try {
-      const mmsis =
-        alert.relatedMmsi === null
-          ? [alert.mmsi]
-          : [alert.mmsi, alert.relatedMmsi];
-      const owners = await this.vessels.ownersOf(mmsis);
+      // The current owners only (as the alert is read over REST), not the owner at ingest time.
+      const owners = await this.vessels.ownersOf(alertMmsis(alert));
       this.broadcaster.publish(
         REALTIME_SERVER_EVENTS.ALERT_UPDATED,
         toRealtimeAlert(alert),
-        alertRooms([
-          alert.orgId,
-          ...[...owners.values()].map((owner) => owner.orgId),
-        ]),
+        alertRooms([...owners.values()].map((owner) => owner.orgId)),
       );
     } catch (error) {
       this.logger.warn({ err: error, alertId: alert.id }, 'Alert push failed');
@@ -412,9 +413,25 @@ function registryKeys(groupBy: SeriesGroupBy): readonly string[] {
   }
 }
 
+/** `400 VALIDATION_FAILED`: the range spans more than {@link MAX_SERIES_BUCKETS} buckets. */
+function tooManyBuckets(bucket: SeriesBucket): ValidationFailedError {
+  return new ValidationFailedError([
+    {
+      field: 'from',
+      message: `At most ${MAX_SERIES_BUCKETS} buckets of ${bucket} per request`,
+      code: 'maxBuckets',
+    },
+  ]);
+}
+
 function alertNotFound(id: string): DomainError {
   return new DomainError('ALERT_NOT_FOUND', {
     detail: `No alert with id ${id}`,
     extra: { id },
   });
+}
+
+/** The read state owner of a principal: the user in its active organization. */
+function readerOf(principal: Principal): AlertReader {
+  return { userId: principal.id, orgId: principal.orgId };
 }

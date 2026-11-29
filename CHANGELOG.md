@@ -6,6 +6,51 @@ All notable changes to `ais-its-notification-service` are documented in this fil
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Upgrade to `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+patch K1–K9), alerts marked read by id, and one webhook error for blocked and unknown hosts.
+**Rolling update from 0.2.0**: migration `0004_alert_reads` only adds a table; a 0.2.0 replica
+answers `POST /alerts/read` with `ids` with `400` (unknown property) and counts alerts marked read
+by id as unread until the rollout ends.
+
+### Added
+
+- `POST /api/v2/alerts/read` with `{ ids }` (1–100 alert ids, not combined with `upTo`): marks
+  exactly those alerts read for the user in the active organization without moving the read
+  mark (ids the user cannot see are skipped), so the bell can mark exactly what it shows. A later
+  merge or reopen makes such an alert unread again; `GET /alerts/unread-count` and the answer of
+  `POST /alerts/read` count them out. Table `alert_reads` (migration `0004_alert_reads`); the
+  hourly housekeeping removes rows the user's read mark has passed and rows older than the
+  alerts' retention.
+- Audit records carry the names of the time (`audit.recorded.v1` `labels.targetLabel`, kit
+  0.3.1 K5): the alert rule name (`alert_rule.*`), the channel (`notification.test`) and the
+  alert title (`alert.acknowledge`, `alert.resolve`).
+
+### Changed
+
+- Dependencies: `@darmawanweb/ais-its-contracts` `^0.4.1` and `@darmawanweb/ais-its-nest`
+  `^0.3.1` (`pnpm why` shows one copy of each). The exclusive-consumer changes of the kit do not
+  apply (the service has no exclusive consumer); the NATS drain at shutdown is bounded
+  (`NATS drain did not finish within … ms`).
+
+### Fixed
+
+- Webhooks: a target host that resolves to a blocked (loopback, private, link-local) address and
+  one that does not resolve now fail with the same error, `Webhook target is not reachable or not
+allowed`, and are both retried — in `POST /notifications/test` and in stored delivery errors —
+  instead of `<host> resolves to a blocked address` and `Webhook unreachable: ENOTFOUND`, which
+  let users with `alert_rule:write` enumerate the deployment's internal host names (security
+  review). The service log keeps the host and the reason (`Webhook target refused or not
+resolved`); regression test `webhook.channel.spec.ts`.
+
+### Verified
+
+- A resolution announced twice with the same event id (a detector instance that lost its role
+  re-announcing, K6) resolves the inbox alert once and leaves the next occurrence's alert open,
+  also when its idempotency record is gone (it is older than that occurrence): new case in
+  `test/resolutions.int.test.ts`.
+
 ## [0.2.0] - 2026-11-23
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the
@@ -13,14 +58,28 @@ local workarounds give way to the kit), inbox alerts resolved by their detectors
 (`alert.resolved.v1`), the web app's backend gaps, and the hardening after the 0.1.0 review.
 **Deploy before safety and surveillance 0.2** (they publish `alert.resolved.v1`; 0.1 skips it).
 
+**Rolling update from 0.1**: replicas share the alert deliveries, and a 0.1 worker signs a
+delivery of a webhook channel created or rotated on 0.2 with `WEBHOOK_SIGNING_SECRET` and no
+`X-AIS-ITS-Key-Id` (a receiver set up with the channel's own secret rejects it, and 0.1 fails a
+4xx for good; without that secret 0.1 fails the delivery at once with `Webhooks are not
+configured`), and rules written through 0.1 get no channel key. Keep `WEBHOOK_SIGNING_SECRET` set
+until no 0.1 replica is left, and finish the rollout (or drain 0.1) before tenants create or
+rotate webhook channels, or use a `Recreate` rollout. Until then, 0.1 replicas answer the new
+routes with `400` (`GET /alerts/unread-count`, `GET /alerts/export.csv`, matched as
+`GET /alerts/:id`) or `404` (the others).
+
 ### Added
 
 - **Detector resolutions**: the `notification-alerts` consumer handles `alert.resolved.v1` (same
-  durable and subject as the raise, so a raise and its resolution stay ordered): the unresolved
-  (open or acknowledged) alert of the `dedupKey` is resolved by the system (`resolved_by` `NULL`,
-  `resolved_at` = `resolvedAt`, reason, event id and data kept) and leaves `open_alerts`, unless
-  it merged an occurrence later than `resolvedAt`; idempotent by envelope id, no rule deliveries,
-  `alert:updated` through the fan-out. Pure rule `resolveByDetector` (`notify.alert_lifecycle`);
+  durable and subject as the raise): the unresolved (open or acknowledged) alert of the
+  `dedupKey` is resolved by the system (`resolved_by` `NULL`, `resolved_at` = `resolvedAt`,
+  reason, event id and data kept) and leaves `open_alerts`, unless it merged an occurrence later
+  than `resolvedAt`; idempotent by envelope id, no rule deliveries, `alert:updated` through the
+  fan-out to the vessels' current owners. The kit does not keep raise → resolve order (a nak'd
+  raise is redelivered after later messages of its subject; replicas handle both at once), so a
+  resolution whose raise (`alertId`) is not stored yet fails retryably until it is (no `not_found`
+  for an occurrence still on its way, no new alert left open by a late escalation) and is applied
+  to what is there on its last delivery. Pure rule `resolveByDetector` (`notify.alert_lifecycle`);
   metric `aisits_alert_resolutions_total{outcome}`.
 - `AlertDto`: `messageKey` / `messageParams` (platform convention: read from `data` and
   validated, otherwise `null`), `resolutionReason`, `resolutionMessageKey`,
@@ -31,7 +90,9 @@ local workarounds give way to the kit), inbox alerts resolved by their detectors
   and active organization (only moves forward; bodiless requests allowed).
 - `GET /api/v2/alerts/stats/series?from&to&bucket=1h|1d&groupBy=severity|type|domain&tz`: counts
   per local hour or day of the first occurrence with the filters and tenancy of the inbox, empty
-  buckets included (at most 1 000).
+  buckets included; the first bucket starts at `from` and the last ends at `to` (inclusive), so
+  partial buckets count only their part of the range and the totals match `GET /alerts`; at most
+  1 000 buckets as returned (`400` beyond).
 - `GET /api/v2/alerts/export.csv`: the filters of `GET /alerts` as streamed CSV, headers in `id` /
   `en` by `Accept-Language`, formula cells neutralized, at most `ALERT_EXPORT_MAX_ROWS` (default
   100 000) rows with `X-Truncated: true` beyond; `Content-Disposition`, `Content-Language` and
@@ -67,7 +128,8 @@ total, lastDeliveredAt, successRate }` of the organization's rules (default 30 d
   `@nestjs/terminus` gRPC peers kept out of the production install).
 - The alert fan-out uses the contracts core subscription `notification-realtime-fanout`
   (`subjects.notificationRealtime()`, `RealtimeAlertFanoutSchema`, `delivery: 'fanout'`, payload
-  validated by the kit); subject and payload are unchanged, so 0.1 and 0.2 instances interoperate.
+  validated by the kit); subject and payload are unchanged, so 0.1 and 0.2 instances share the
+  fan-out (webhooks and the new routes do not mix during a rolling update: see above).
 - `WEBHOOK_SIGNING_SECRET` only signs webhook channels created before 0.2.0 (key id `deployment`)
   until their secret is rotated; the webhook channel no longer needs it (no more
   `CHANNEL_NOT_CONFIGURED` for webhooks).
@@ -111,6 +173,9 @@ total, lastDeliveredAt, successRate }` of the organization's rules (default 30 d
 - A `fleet.vessel.upserted.v1` redelivered after the vessel's deletion re-inserted the deleted
   vessel for good (its former owner kept seeing its alerts and matching rules).
 - Removed the stale `@types/nodemailer` (8.x): nodemailer 10 ships its own types.
+- Acknowledge and resolve over REST pushed `alert:updated` to the organization that owned the
+  vessel when the alert was stored, also after the vessel changed owner (that organization can no
+  longer read the alert): pushes go to the current owners only, as the alert is read.
 
 ### Removed
 
@@ -147,6 +212,7 @@ total, lastDeliveredAt, successRate }` of the organization's rules (default 30 d
 - Metrics `aisits_ws_connections`, `aisits_notifications_sent_total{channel,outcome}` and
   ingestion, e-mail and realtime counters; `GET /api/v2/notifications/methodology`.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-notification-service/releases/tag/v0.1.0
