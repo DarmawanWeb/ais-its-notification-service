@@ -106,6 +106,7 @@ export class NotificationsService {
         action: 'notification.test',
         targetType: 'channel',
         meta: { channel: input.channel, outcome },
+        labels: { targetLabel: input.channel },
       },
       principal,
       request,

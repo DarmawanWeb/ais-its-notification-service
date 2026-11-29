@@ -6,6 +6,68 @@ All notable changes to `ais-its-notification-service` are documented in this fil
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-29
+
+Upgrade to `@darmawanweb/ais-its-contracts` 0.4.1 and `@darmawanweb/ais-its-nest` 0.3.1 (kit
+patch K1–K9), alerts marked read by id, and one webhook error for blocked and unknown hosts.
+**Rolling update from 0.2.0**: migration `0004_alert_reads` only adds a table; a 0.2.0 replica
+answers `POST /alerts/read` with `ids` with `400` (unknown property) and counts alerts marked read
+by id as unread until the rollout ends.
+
+### Added
+
+- `LICENSE` (Private License, as the other AIS Maritime Intelligence repositories) and a
+  _License_ section in the README.
+- Realtime pushes (`alert:raised` / `alert:updated`) and the `alert` of webhook bodies carry the
+  optional `RealtimeAlert` members of contracts 0.4.2: `messageKey` / `messageParams` and
+  `resolvedAt`, `resolvedBy`, `resolutionEventId`, `resolutionReason`, `resolutionMessageKey`,
+  `resolutionMessageParams`, read as `AlertDto` reads them (`null` when not applicable), for every
+  push (raise, acknowledgement, user and detector resolution). Clients no longer need
+  `GET /alerts/:id` after a resolution push; a 0.2.0 replica sends the alert without them and
+  clients fetch it as before.
+- `POST /api/v2/alerts/read` with `{ ids }` (1–100 alert ids, not combined with `upTo`): marks
+  exactly those alerts read for the user in the active organization without moving the read
+  mark (ids the user cannot see are skipped), so the bell can mark exactly what it shows. A later
+  merge or reopen makes such an alert unread again; `GET /alerts/unread-count` and the answer of
+  `POST /alerts/read` count them out. Table `alert_reads` (migration `0004_alert_reads`); the
+  hourly housekeeping removes rows the user's read mark has passed and rows older than the
+  alerts' retention.
+- Audit records carry the names of the time (`audit.recorded.v1` `labels.targetLabel`, kit
+  0.3.1 K5): the alert rule name (`alert_rule.*`), the channel (`notification.test`) and the
+  alert title (`alert.acknowledge`, `alert.resolve`).
+
+### Changed
+
+- Dependencies: `@darmawanweb/ais-its-contracts` `^0.4.1` and `@darmawanweb/ais-its-nest`
+  `^0.3.1` (`pnpm why` shows one copy of each). The exclusive-consumer changes of the kit do not
+  apply (the service has no exclusive consumer); the NATS drain at shutdown is bounded
+  (`NATS drain did not finish within … ms`).
+- NATS credentials (kit `^0.3.2` with contracts `^0.4.2`, kit UPGRADING 0.3.1 -> 0.3.2; one copy
+  of each in the lockfile): `NATS_USER` + `NATS_PASSWORD`, `NATS_TOKEN`, `NATS_CREDS_FILE` or
+  `NATS_NKEY_SEED`, and `NATS_TLS_CA_FILE` for a private CA (README _Configuration_,
+  `.env.example`). The startup line names the method; a production instance without credentials
+  logs a warning at connect (`NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise). No code
+  change.
+- `Dockerfile`: the `node:24-alpine` base image is pinned by digest (Dependabot's `docker`
+  updates move it).
+
+### Fixed
+
+- Webhooks: a target host that resolves to a blocked (loopback, private, link-local) address and
+  one that does not resolve now fail with the same error, `Webhook target is not reachable or not
+allowed`, and are both retried — in `POST /notifications/test` and in stored delivery errors —
+  instead of `<host> resolves to a blocked address` and `Webhook unreachable: ENOTFOUND`, which
+  let users with `alert_rule:write` enumerate the deployment's internal host names (security
+  review). The service log keeps the host and the reason (`Webhook target refused or not
+resolved`); regression test `webhook.channel.spec.ts`.
+
+### Verified
+
+- A resolution announced twice with the same event id (a detector instance that lost its role
+  re-announcing, K6) resolves the inbox alert once and leaves the next occurrence's alert open,
+  also when its idempotency record is gone (it is older than that occurrence): new case in
+  `test/resolutions.int.test.ts`.
+
 ## [0.2.0] - 2026-11-23
 
 Upgrade to `@darmawanweb/ais-its-contracts` 0.4.0 and `@darmawanweb/ais-its-nest` 0.3.0 (the
@@ -167,6 +229,7 @@ total, lastDeliveredAt, successRate }` of the organization's rules (default 30 d
 - Metrics `aisits_ws_connections`, `aisits_notifications_sent_total{channel,outcome}` and
   ingestion, e-mail and realtime counters; `GET /api/v2/notifications/methodology`.
 
-[Unreleased]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/DarmawanWeb/ais-its-notification-service/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/DarmawanWeb/ais-its-notification-service/releases/tag/v0.1.0

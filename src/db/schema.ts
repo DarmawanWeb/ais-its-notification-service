@@ -140,6 +140,28 @@ export const alertReadMarks = serviceSchema.table(
 );
 
 /**
+ * Alerts a user marked read one by one (`POST /alerts/read` with `ids`), per
+ * active organization: read while `read_at` is not before the alert's
+ * `updated_at` (migration 0004).
+ */
+export const alertReads = serviceSchema.table(
+  'alert_reads',
+  {
+    userId: pg.uuid('user_id').notNull(),
+    orgId: pg.uuid('org_id'),
+    alertId: pg.uuid('alert_id').notNull(),
+    readAt: timestamptz('read_at').notNull().defaultNow(),
+  },
+  (table) => [
+    pg
+      .unique('alert_reads_key')
+      .on(table.userId, table.orgId, table.alertId)
+      .nullsNotDistinct(),
+    pg.index('alert_reads_read_at_idx').on(table.readAt),
+  ],
+);
+
+/**
  * The unresolved inbox alert of each dedup key, a regular table beside the
  * hypertable so the merge lookup never searches or locks compressed chunks
  * (`0002_review_hardening.sql`).

@@ -1,3 +1,4 @@
+import type { FieldError } from '@darmawanweb/ais-its-contracts/api';
 import {
   CurrentPrincipal,
   type Principal,
@@ -44,7 +45,11 @@ import {
   AlertOccurrencePageDto,
   ListOccurrencesQuery,
 } from './dto/occurrence.dto.js';
-import { MarkAlertsReadDto, UnreadCountDto } from './dto/read-state.dto.js';
+import {
+  MarkAlertsReadDto,
+  MAX_MARK_READ_IDS,
+  UnreadCountDto,
+} from './dto/read-state.dto.js';
 
 /** Response header telling that a CSV export was cut at `ALERT_EXPORT_MAX_ROWS`. */
 export const TRUNCATED_HEADER = 'X-Truncated';
@@ -60,8 +65,15 @@ const AlertCursorSchema = z.object({
  * DTO-typed `@Body()` would refuse.
  */
 const MarkReadBodySchema = z
-  .object({ upTo: z.iso.datetime({ offset: true }).optional() })
+  .object({
+    upTo: z.iso.datetime({ offset: true }).optional(),
+    ids: z.array(z.uuid()).min(1).max(MAX_MARK_READ_IDS).optional(),
+  })
   .strict()
+  .refine((body) => body.upTo === undefined || body.ids === undefined, {
+    message: 'upTo and ids cannot be combined',
+    path: ['ids'],
+  })
   .optional();
 
 const OccurrenceCursorSchema = z.object({
@@ -148,7 +160,8 @@ export class AlertsController {
     summary: 'Unread open alerts of the user in the active organization',
     description:
       'Open alerts visible to the user stored or changed (`updatedAt`) after the read mark of POST /alerts/read; ' +
-      'every open alert before the first mark. The mark is per user and active organization.',
+      'every open alert before the first mark, less the alerts marked read by id since their last change. ' +
+      'The read state is per user and active organization.',
   })
   @ApiOkResponse({ type: UnreadCountDto })
   async unreadCount(
@@ -162,10 +175,14 @@ export class AlertsController {
   @HttpCode(HttpStatus.OK)
   @RequirePermissions('alert:read')
   @ApiOperation({
-    summary: 'Mark the alerts read up to a time',
+    summary: 'Mark alerts read: up to a time, or exactly the given ones',
     description:
-      'Moves the read mark of the user in the active organization forward to `upTo` (default and maximum: now; ' +
-      'it never moves backwards) and answers the new unread count. Bodiless requests mark everything read.',
+      'With `upTo` (or bodiless): moves the read mark of the user in the active organization forward to `upTo` ' +
+      '(default and maximum: now; it never moves backwards). With `ids` (1–' +
+      String(MAX_MARK_READ_IDS) +
+      ' alert ids): marks exactly those alerts read without moving the mark (ids the user cannot see are ' +
+      'skipped); a later merge or reopen makes such an alert unread again. `upTo` and `ids` cannot be ' +
+      'combined. Answers the new unread count. Bodiless requests mark everything read.',
   })
   @ApiBody({ type: MarkAlertsReadDto, required: false })
   @ApiOkResponse({ type: UnreadCountDto })
@@ -183,18 +200,16 @@ export class AlertsController {
                 message: `property ${key} should not exist`,
                 code: 'whitelistValidation',
               }))
-            : [
-                {
-                  field: issue.path.join('.') || 'body',
-                  message:
-                    issue.path[0] === 'upTo'
-                      ? 'upTo must be an ISO-8601 date-time'
-                      : 'The body must be an object',
-                  code: issue.path[0] === 'upTo' ? 'isIso8601' : 'isObject',
-                },
-              ],
+            : [markReadIssue(issue)],
         ),
       );
+    }
+    if (body.data?.ids !== undefined) {
+      const { unread, readUpTo } = await this.alerts.markAlertsRead(
+        [...new Set(body.data.ids)],
+        principal,
+      );
+      return new UnreadCountDto(unread, readUpTo);
     }
     const upTo =
       body.data?.upTo === undefined ? undefined : new Date(body.data.upTo);
@@ -351,4 +366,30 @@ export class AlertsController {
   ): Promise<AlertDto> {
     return new AlertDto(await this.alerts.resolve(id, principal, request));
   }
+}
+
+/** The field error of a `POST /alerts/read` body issue. */
+function markReadIssue(issue: z.core.$ZodIssue): FieldError {
+  const [field] = issue.path;
+  if (field === 'upTo')
+    return {
+      field: 'upTo',
+      message: 'upTo must be an ISO-8601 date-time',
+      code: 'isIso8601',
+    };
+  if (field === 'ids') {
+    const combined = issue.code === 'custom';
+    return {
+      field: issue.path.join('.'),
+      message: combined
+        ? 'upTo and ids cannot be combined'
+        : `ids must be 1 to ${String(MAX_MARK_READ_IDS)} alert ids (UUIDs)`,
+      code: combined ? 'isExclusive' : 'isUuidArray',
+    };
+  }
+  return {
+    field: 'body',
+    message: 'The body must be an object',
+    code: 'isObject',
+  };
 }

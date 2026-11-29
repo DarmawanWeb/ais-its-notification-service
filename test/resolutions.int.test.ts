@@ -279,6 +279,90 @@ describe('detector resolutions and the realtime fan-out (two instances)', () => 
     ).toBe('not_found');
   });
 
+  it('applies a resolution announced twice with the same event id once, leaving the next occurrence open (K6)', async () => {
+    // A detector instance that lost its role may announce a resolution the
+    // new active instance announced as well (kit 0.3.1, K6): same event id.
+    const raise = alertRaised(vessel, {
+      dedupKey: `ews:${vessel}:announced-twice`,
+      occurredAt: new Date(Date.now() - 30 * MINUTE).toISOString(),
+    });
+    await raiseAlert(a, raise);
+    await storedAlert(a, raise.dedupKey);
+    const resolution = alertResolved(raise, {
+      resolvedAt: new Date(Date.now() - 20 * MINUTE).toISOString(),
+    });
+    await resolveAlert(a, resolution);
+    await storedAlert(a, raise.dedupKey, (row) => row.status === 'resolved');
+
+    // The key raises again: a new inbox alert (a later occurrence).
+    const next = alertRaised(vessel, { dedupKey: raise.dedupKey });
+    await raiseAlert(a, next);
+    await storedAlert(a, raise.dedupKey, (row) => row.id === next.id);
+    const { rows: before } = await a.pool.query<{
+      id: string;
+      status: string;
+      updated_at: Date;
+    }>(
+      'SELECT id, status, updated_at FROM alerts WHERE dedup_key = $1 ORDER BY occurred_at',
+      [raise.dedupKey],
+    );
+    expect(before.map((row) => row.status)).toEqual(['resolved', 'open']);
+
+    // The second announcement, on both instances and through the stream.
+    for (const service of [a, b]) {
+      expect(
+        await service.app
+          .get(AlertIngestService)
+          .resolve(
+            { id: resolution.id, source: 'safety', data: resolution },
+            FIRST_DELIVERY,
+          ),
+      ).toBe('duplicate');
+    }
+    await a.publisher.publishEvent(EVENT_TYPES.ALERT_RESOLVED, resolution, {
+      id: resolution.id,
+      msgId: newId(),
+    });
+    const marker = alertRaised(vessel, {
+      dedupKey: `ews:${vessel}:announced-twice-marker`,
+    });
+    await raiseAlert(a, marker);
+    await storedAlert(a, marker.dedupKey);
+
+    const { rows: after } = await a.pool.query<{
+      id: string;
+      status: string;
+      updated_at: Date;
+    }>(
+      'SELECT id, status, updated_at FROM alerts WHERE dedup_key = $1 ORDER BY occurred_at',
+      [raise.dedupKey],
+    );
+    expect(after).toEqual(before);
+    expect(await storedAlert(a, raise.dedupKey)).toMatchObject({
+      id: next.id,
+      status: 'open',
+      resolutionEventId: null,
+    });
+
+    // Even without its idempotency record the old resolution does not end
+    // the later occurrence: it is older than the occurrence.
+    await a.pool.query('DELETE FROM processed_events WHERE event_id = $1', [
+      resolution.id,
+    ]);
+    expect(
+      await a.app
+        .get(AlertIngestService)
+        .resolve(
+          { id: resolution.id, source: 'safety', data: resolution },
+          FIRST_DELIVERY,
+        ),
+    ).toBe('later_occurrence');
+    expect(await storedAlert(a, raise.dedupKey)).toMatchObject({
+      id: next.id,
+      status: 'open',
+    });
+  });
+
   it('pushes the acknowledgement and the resolution to sockets on every instance', async () => {
     const onA = await connect(a, { roles: ['authority'], orgId: newId() });
     const onB = await connect(b, { roles: ['viewer'], orgId: org });
@@ -300,11 +384,27 @@ describe('detector resolutions and the realtime fan-out (two instances)', () => 
     for (const client of [onA, onB])
       await client.push('alert:updated', raise.id, 'acknowledged');
 
-    // Resolved by its detector (consumed by either instance): every client sees it.
-    await resolveAlert(a, alertResolved(raise));
+    // Resolved by its detector (consumed by either instance): every client sees it,
+    // with the resolution members of contracts 0.4.2 (no GET /alerts/:id needed).
+    const resolution = alertResolved(raise, {
+      data: {
+        messageKey: 'safety.ews.cleared',
+        messageParams: { pipeline: 'Test corridor' },
+      },
+    });
+    await resolveAlert(a, resolution);
     for (const client of [onA, onB]) {
       const pushed = await client.push('alert:updated', raise.id, 'resolved');
-      expect(pushed).toMatchObject({ occurrences: 1, data: raise.data });
+      expect(pushed).toMatchObject({
+        occurrences: 1,
+        data: raise.data,
+        resolvedBy: null,
+        resolvedAt: resolution.resolvedAt,
+        resolutionEventId: resolution.id,
+        resolutionReason: resolution.reason,
+        resolutionMessageKey: 'safety.ews.cleared',
+        resolutionMessageParams: { pipeline: 'Test corridor' },
+      });
     }
     expect(await alertDto(a, raise.id)).toMatchObject({
       status: 'resolved',

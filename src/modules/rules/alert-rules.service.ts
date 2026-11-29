@@ -314,6 +314,7 @@ export class AlertRulesService {
         targetId: rule.id,
         orgId: rule.orgId,
         meta,
+        labels: { targetLabel: rule.name },
       },
       principal,
       request,

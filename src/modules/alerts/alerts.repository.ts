@@ -34,8 +34,20 @@ import type {
   InboxAlert,
 } from './alert.js';
 
-const { alertOccurrences, alertReadMarks, alerts, openAlerts, vessels } =
-  schema;
+const {
+  alertOccurrences,
+  alertReadMarks,
+  alertReads,
+  alerts,
+  openAlerts,
+  vessels,
+} = schema;
+
+/** The user and active organization a read state belongs to. */
+export interface AlertReader {
+  readonly userId: string;
+  readonly orgId: string | null;
+}
 
 /** A new inbox alert (the database fills the timestamps). */
 export type NewInboxAlert = Omit<InboxAlert, 'createdAt' | 'updatedAt'>;
@@ -364,11 +376,47 @@ export class AlertsRepository {
   }
 
   /**
+   * Marks the alerts of `ids` visible in `scope` read for a user in an
+   * organization (`read_at` = now, the database time `updated_at` is
+   * compared with); ids of other tenants or of no alert are skipped.
+   *
+   * @returns the number of alerts marked
+   */
+  async markAlertsRead(
+    reader: AlertReader,
+    scope: AlertScope,
+    ids: readonly string[],
+  ): Promise<number> {
+    if (ids.length === 0) return 0;
+    const visible = await this.db
+      .selectDistinct({ id: alerts.id })
+      .from(alerts)
+      .where(and(inArray(alerts.id, [...ids]), this.scopeCondition(scope)));
+    if (visible.length === 0) return 0;
+    await this.db
+      .insert(alertReads)
+      .values(
+        visible.map(({ id }) => ({
+          userId: reader.userId,
+          orgId: reader.orgId,
+          alertId: id,
+        })),
+      )
+      .onConflictDoUpdate({
+        target: [alertReads.userId, alertReads.orgId, alertReads.alertId],
+        set: { readAt: sql`now()` },
+      });
+    return visible.length;
+  }
+
+  /**
    * Open alerts visible in `scope` stored or changed after `readUpTo`
-   * (`updated_at`; every open alert without a mark).
+   * (`updated_at`; every open alert without a mark) and after the reader
+   * marked them read one by one ({@link markAlertsRead}).
    */
   async countUnread(
     scope: AlertScope,
+    reader: AlertReader,
     readUpTo: Date | undefined,
   ): Promise<number> {
     const [row] = await this.db
@@ -381,9 +429,45 @@ export class AlertsRepository {
           readUpTo === undefined
             ? undefined
             : sql`${alerts.updatedAt} > ${readUpTo}`,
+          notExists(
+            this.db
+              .select({ alertId: alertReads.alertId })
+              .from(alertReads)
+              .where(
+                and(
+                  eq(alertReads.userId, reader.userId),
+                  reader.orgId === null
+                    ? isNull(alertReads.orgId)
+                    : eq(alertReads.orgId, reader.orgId),
+                  eq(alertReads.alertId, alerts.id),
+                  gte(alertReads.readAt, alerts.updatedAt),
+                ),
+              ),
+          ),
         ),
       );
     return row?.count ?? 0;
+  }
+
+  /**
+   * Removes alerts marked read one by one that the reader's read mark has
+   * passed (`read_at <= read_up_to`: the mark covers them) and those older
+   * than `before` (their alerts are gone with the `ALERTS` retention or
+   * changed since).
+   *
+   * @returns the number of rows removed
+   */
+  async pruneAlertReads(before: Date): Promise<number> {
+    const { rowCount } = await this.db.execute(sql`
+      DELETE FROM ${alertReads} r
+      WHERE r.read_at < ${before}
+         OR EXISTS (
+           SELECT 1 FROM ${alertReadMarks} m
+           WHERE m.user_id = r.user_id
+             AND m.org_id IS NOT DISTINCT FROM r.org_id
+             AND m.read_up_to >= r.read_at
+         )`);
+    return rowCount ?? 0;
   }
 
   /** Alerts matching the filter, counted up to `max` (a capped count for exports). */

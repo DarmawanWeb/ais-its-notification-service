@@ -3,6 +3,7 @@ import { newId } from '@darmawanweb/ais-its-contracts/domain';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as z from 'zod';
 
+import { AlertsRepository } from '../src/modules/alerts/alerts.repository.js';
 import {
   alertRaised,
   raiseAlert,
@@ -213,6 +214,92 @@ describe('alert inbox API (web app gaps)', () => {
     for (const payload of [{ upTo: 'yesterday' }, { until: 'now' }]) {
       const invalid = await call('POST', '/alerts/read', user, { payload });
       expect(invalid.statusCode).toBe(400);
+      expect(ProblemSchema.parse(invalid.json()).code).toBe(
+        'VALIDATION_FAILED',
+      );
+    }
+  });
+
+  it('marks exactly the alerts of ids read, without moving the read mark', async () => {
+    const user = { roles: ['viewer'] as Role[], orgId: orgA, userId: newId() };
+    const unreadCount = async () =>
+      UnreadSchema.parse(
+        (await call('GET', '/alerts/unread-count', user)).json(),
+      );
+    const keys = ['shown-1', 'shown-2', 'not-shown'].map(
+      (name) => `ews:${vesselA}:ids-${name}`,
+    );
+    const raised = [];
+    for (const dedupKey of keys) {
+      const alert = alertRaised(vesselA, { dedupKey });
+      await raiseAlert(service, alert);
+      await storedAlert(service, dedupKey);
+      raised.push(alert);
+    }
+    const [shown1, shown2, notShown] = raised;
+    if (shown1 === undefined || shown2 === undefined || notShown === undefined)
+      throw new Error('three alerts expected');
+    const before = await unreadCount();
+    expect(before.readUpTo).toBeNull();
+
+    // The bell shows two of them; an alert of another tenant is skipped.
+    const otherTenant = alertRaised(vesselB, {
+      dedupKey: `ews:${vesselB}:ids-other-tenant`,
+    });
+    await raiseAlert(service, otherTenant);
+    await storedAlert(service, otherTenant.dedupKey);
+    const read = await call('POST', '/alerts/read', user, {
+      payload: { ids: [shown1.id, shown2.id, shown2.id, otherTenant.id] },
+    });
+    expect(read.statusCode, read.body).toBe(200);
+    expect(UnreadSchema.parse(read.json())).toEqual({
+      unread: before.unread - 2,
+      readUpTo: null,
+    });
+    // Per user: a colleague still has them unread.
+    expect(
+      UnreadSchema.parse(
+        (
+          await call('GET', '/alerts/unread-count', {
+            ...user,
+            userId: newId(),
+          })
+        ).json(),
+      ).unread,
+    ).toBe(before.unread);
+
+    // A merge into a shown alert makes it unread again.
+    await raiseAlert(
+      service,
+      alertRaised(vesselA, { dedupKey: shown1.dedupKey, severity: 'critical' }),
+    );
+    await storedAlert(service, shown1.dedupKey, (row) => row.occurrences === 2);
+    expect((await unreadCount()).unread).toBe(before.unread - 1);
+
+    // Once the read mark passed them, the rows are pruned and nothing changes.
+    const marked = await call('POST', '/alerts/read', user, { payload: {} });
+    expect(UnreadSchema.parse(marked.json()).unread).toBe(0);
+    const { rowCount: kept } = await service.pool.query(
+      'SELECT 1 FROM alert_reads WHERE user_id = $1',
+      [user.userId],
+    );
+    expect(kept).toBe(2);
+    await service.app.get(AlertsRepository).pruneAlertReads(new Date(0));
+    const { rowCount: left } = await service.pool.query(
+      'SELECT 1 FROM alert_reads WHERE user_id = $1',
+      [user.userId],
+    );
+    expect(left).toBe(0);
+    expect((await unreadCount()).unread).toBe(0);
+
+    for (const payload of [
+      { ids: [] },
+      { ids: ['not-a-uuid'] },
+      { ids: Array.from({ length: 101 }, () => newId()) },
+      { ids: [shown1.id], upTo: new Date().toISOString() },
+    ]) {
+      const invalid = await call('POST', '/alerts/read', user, { payload });
+      expect(invalid.statusCode, JSON.stringify(payload)).toBe(400);
       expect(ProblemSchema.parse(invalid.json()).code).toBe(
         'VALIDATION_FAILED',
       );

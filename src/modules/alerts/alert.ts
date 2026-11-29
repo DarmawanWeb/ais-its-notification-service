@@ -11,6 +11,8 @@ import {
 } from '@darmawanweb/ais-its-contracts/realtime';
 import type { Principal } from '@darmawanweb/ais-its-nest/auth';
 
+import { localizableTextOf } from '../../domain/alert-text.js';
+
 /** An alert of the inbox (`alerts` row). */
 export interface InboxAlert {
   readonly id: string;
@@ -133,8 +135,15 @@ export function newInboxAlert(
   };
 }
 
-/** The alert as pushed to clients (`alert:raised` / `alert:updated`, contracts `RealtimeAlert`). */
+/**
+ * The alert as pushed to clients (`alert:raised` / `alert:updated`, contracts
+ * `RealtimeAlert`), with the localizable texts and the resolution members of
+ * contracts 0.4.2 read as `AlertDto` reads them, so a client needs no
+ * `GET /alerts/:id` after a push.
+ */
 export function toRealtimeAlert(alert: InboxAlert): RealtimeAlert {
+  const text = localizableTextOf(alert.data);
+  const resolution = localizableTextOf(alert.resolutionData);
   return {
     id: alert.id,
     type: alert.type,
@@ -153,6 +162,18 @@ export function toRealtimeAlert(alert: InboxAlert): RealtimeAlert {
     lastOccurredAt: alert.lastOccurredAt.toISOString(),
     occurrences: alert.occurrences,
     data: alert.data,
+    messageKey: text.messageKey,
+    messageParams:
+      text.messageParams === null ? null : { ...text.messageParams },
+    resolvedAt: alert.resolvedAt?.toISOString() ?? null,
+    resolvedBy: alert.resolvedBy,
+    resolutionEventId: alert.resolutionEventId,
+    resolutionReason: alert.resolutionReason,
+    resolutionMessageKey: resolution.messageKey,
+    resolutionMessageParams:
+      resolution.messageParams === null
+        ? null
+        : { ...resolution.messageParams },
   };
 }
 

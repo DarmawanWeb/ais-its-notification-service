@@ -723,7 +723,7 @@
     },
     "/api/v2/alerts/unread-count": {
       "get": {
-        "description": "Open alerts visible to the user stored or changed (`updatedAt`) after the read mark of POST /alerts/read; every open alert before the first mark. The mark is per user and active organization.",
+        "description": "Open alerts visible to the user stored or changed (`updatedAt`) after the read mark of POST /alerts/read; every open alert before the first mark, less the alerts marked read by id since their last change. The read state is per user and active organization.",
         "operationId": "AlertsController_unreadCount",
         "parameters": [],
         "responses": {
@@ -759,7 +759,7 @@
     },
     "/api/v2/alerts/read": {
       "post": {
-        "description": "Moves the read mark of the user in the active organization forward to `upTo` (default and maximum: now; it never moves backwards) and answers the new unread count. Bodiless requests mark everything read.",
+        "description": "With `upTo` (or bodiless): moves the read mark of the user in the active organization forward to `upTo` (default and maximum: now; it never moves backwards). With `ids` (1–100 alert ids): marks exactly those alerts read without moving the mark (ids the user cannot see are skipped); a later merge or reopen makes such an alert unread again. `upTo` and `ids` cannot be combined. Answers the new unread count. Bodiless requests mark everything read.",
         "operationId": "AlertsController_markRead",
         "parameters": [],
         "requestBody": {
@@ -794,7 +794,7 @@
             }
           }
         },
-        "summary": "Mark the alerts read up to a time",
+        "summary": "Mark alerts read: up to a time, or exactly the given ones",
         "tags": [
           "alerts"
         ],
@@ -1310,7 +1310,7 @@
   "info": {
     "title": "AIS Maritime Intelligence — AIS ITS Notification Service",
     "description": "Alert inbox, alert rules and deliveries (e-mail, Telegram, webhook), transactional e-mail and the realtime WebSocket gateway. Realtime: socket.io at path /ws on the same origin (handshake auth { token }, events of @darmawanweb/ais-its-contracts/realtime).",
-    "version": "0.2.0",
+    "version": "0.2.1",
     "contact": {}
   },
   "tags": [
@@ -2498,7 +2498,7 @@
           "unread": {
             "type": "number",
             "minimum": 0,
-            "description": "Open alerts visible to the user stored or changed after `readUpTo` (all open alerts without a mark)"
+            "description": "Open alerts visible to the user stored or changed after `readUpTo` (all open alerts without a mark) and after the user marked them read by id"
           },
           "readUpTo": {
             "type": "string",
@@ -2518,7 +2518,17 @@
           "upTo": {
             "type": "string",
             "format": "date-time",
-            "description": "Alerts stored or changed up to this time (their `updatedAt`) count as read; default and maximum: now. The mark never moves backwards."
+            "description": "Alerts stored or changed up to this time (their `updatedAt`) count as read; default and maximum: now. The mark never moves backwards. Not with `ids`."
+          },
+          "ids": {
+            "minItems": 1,
+            "maxItems": 100,
+            "description": "Exactly these alerts count as read (until a later merge or reopen changes them), without moving the read mark; ids the user cannot see are skipped. Not with `upTo`.",
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         }
       },

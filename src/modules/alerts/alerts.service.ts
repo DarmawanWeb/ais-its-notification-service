@@ -37,6 +37,7 @@ import { exportHeader, exportRow } from './alert-export.js';
 import { assembleSeries } from './alert-series.js';
 import {
   type AlertOccurrenceRow,
+  type AlertReader,
   AlertsRepository,
   type OccurrenceCursor,
 } from './alerts.repository.js';
@@ -151,12 +152,14 @@ export class AlertsService {
   async unread(
     principal: Principal,
   ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
     const readUpTo = await this.alerts.findReadMark(
-      principal.id,
-      principal.orgId,
+      reader.userId,
+      reader.orgId,
     );
     const unread = await this.alerts.countUnread(
       alertScopeOf(principal),
+      reader,
       readUpTo,
     );
     return { unread, readUpTo };
@@ -171,16 +174,38 @@ export class AlertsService {
     principal: Principal,
     now: Date = new Date(),
   ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
     const until = upTo === undefined || upTo > now ? now : upTo;
     const readUpTo = await this.alerts.advanceReadMark(
-      principal.id,
-      principal.orgId,
+      reader.userId,
+      reader.orgId,
       until,
     );
     const unread = await this.alerts.countUnread(
       alertScopeOf(principal),
+      reader,
       readUpTo,
     );
+    return { unread, readUpTo };
+  }
+
+  /**
+   * Marks exactly the alerts of `ids` read for the principal in its active
+   * organization (those it can see; others are skipped), without moving its
+   * read mark. A later merge or reopen makes such an alert unread again.
+   */
+  async markAlertsRead(
+    ids: readonly string[],
+    principal: Principal,
+  ): Promise<{ unread: number; readUpTo: Date | undefined }> {
+    const reader = readerOf(principal);
+    const scope = alertScopeOf(principal);
+    await this.alerts.markAlertsRead(reader, scope, ids);
+    const readUpTo = await this.alerts.findReadMark(
+      reader.userId,
+      reader.orgId,
+    );
+    const unread = await this.alerts.countUnread(scope, reader, readUpTo);
     return { unread, readUpTo };
   }
 
@@ -357,6 +382,7 @@ export class AlertsService {
         targetId: alert.id,
         orgId: alert.orgId,
         meta: { type: alert.type, mmsi: alert.mmsi, status: alert.status },
+        labels: { targetLabel: alert.title },
       },
       principal,
       request,
@@ -403,4 +429,9 @@ function alertNotFound(id: string): DomainError {
     detail: `No alert with id ${id}`,
     extra: { id },
   });
+}
+
+/** The read state owner of a principal: the user in its active organization. */
+function readerOf(principal: Principal): AlertReader {
+  return { userId: principal.id, orgId: principal.orgId };
 }

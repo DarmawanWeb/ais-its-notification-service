@@ -1,6 +1,6 @@
 {
   "name": "ais-its-notification-service",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Alert inbox, alert rules and deliveries (e-mail, Telegram, webhook), transactional e-mail and the realtime WebSocket gateway",
   "displayName": "AIS ITS Notification Service",
@@ -35,8 +35,8 @@
     "prepare": "husky"
   },
   "dependencies": {
-    "@darmawanweb/ais-its-contracts": "^0.4.0",
-    "@darmawanweb/ais-its-nest": "^0.3.0",
+    "@darmawanweb/ais-its-contracts": "^0.4.2",
+    "@darmawanweb/ais-its-nest": "^0.3.2",
     "@nestjs/common": "^12.5.1",
     "@nestjs/core": "^12.5.1",
     "@nestjs/platform-fastify": "^12.5.1",

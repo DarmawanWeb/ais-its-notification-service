@@ -4,7 +4,7 @@ import { request as httpsRequest } from 'node:https';
 import type { LookupFunction } from 'node:net';
 
 import { InjectConfig } from '@darmawanweb/ais-its-nest';
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 
 import type { Config } from '../../../config.js';
 import {
@@ -28,6 +28,27 @@ import { isBlockedAddress } from './targets.js';
 class BlockedTargetError extends Error {
   override readonly name = 'BlockedTargetError';
 }
+
+/**
+ * The one error API callers and tenants see for a target host that resolves
+ * to a blocked address or does not resolve: telling the two apart would let
+ * them enumerate the deployment's internal host names (`POST
+ * /notifications/test`, stored delivery errors). The reason is logged.
+ */
+export const WEBHOOK_TARGET_UNAVAILABLE =
+  'Webhook target is not reachable or not allowed';
+
+/** `getaddrinfo` failures: the host name did not resolve. */
+const DNS_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EAI_FAIL',
+  'EAI_NONAME',
+  'EAI_NODATA',
+  'ENODATA',
+  'ESERVFAIL',
+  'EREFUSED',
+]);
 
 /**
  * DNS lookup that refuses blocked addresses. The connection uses exactly the
@@ -92,6 +113,8 @@ interface HttpOutcome {
  */
 @Injectable()
 export class WebhookChannel {
+  private readonly logger = new Logger(WebhookChannel.name);
+
   constructor(@InjectConfig() private readonly config: Config) {}
 
   /**
@@ -158,12 +181,29 @@ export class WebhookChannel {
         transient ? parseRetryAfter(outcome.retryAfter, new Date()) : undefined,
       );
     } catch (error) {
-      if (error instanceof BlockedTargetError)
-        return failed(error.message, true);
       const code =
         error instanceof Error && 'code' in error
           ? String(error.code)
           : undefined;
+      if (
+        error instanceof BlockedTargetError ||
+        (code !== undefined && DNS_ERROR_CODES.has(code))
+      ) {
+        // Both retried alike: neither the text nor the retries tell a
+        // blocked host from an unknown one.
+        this.logger.warn(
+          {
+            host: target.hostname,
+            deliveryId,
+            reason:
+              error instanceof BlockedTargetError
+                ? 'resolves to a blocked address'
+                : code,
+          },
+          'Webhook target refused or not resolved',
+        );
+        return failed(WEBHOOK_TARGET_UNAVAILABLE, false);
+      }
       return failed(
         `Webhook unreachable: ${code ?? (error instanceof Error ? error.message : 'unknown error')}`,
         false,

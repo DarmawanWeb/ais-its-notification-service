@@ -29,8 +29,10 @@ export const ALERTS_RETENTION_DAYS = 730;
  * Retention of the service's bookkeeping tables (the `alerts` hypertable has
  * TimescaleDB policies): processed event ids after
  * `IDEMPOTENCY_RETENTION_DAYS`, finished deliveries and e-mail log rows after
- * `NOTIFICATION_LOG_RETENTION_DAYS`, and `open_alerts` entries of alerts the
- * retention policy dropped while unresolved; alert e-mails whose NOTIFY
+ * `NOTIFICATION_LOG_RETENTION_DAYS`, `open_alerts` entries of alerts the
+ * retention policy dropped while unresolved, and alerts marked read by id
+ * that the user's read mark has passed (or older than the alerts' retention);
+ * alert e-mails whose NOTIFY
  * request was lost are queued again (`DeliveryWorker.requeueLostEmails`).
  * Runs hourly on every instance (deletes are idempotent, e-mails are claimed
  * before sending).
@@ -83,9 +85,10 @@ export class HousekeepingService
       const emails = await this.emails.prune(logBefore);
       const openAlerts =
         await this.alerts.pruneOrphanedOpenAlerts(alertsBefore);
-      if (events + deliveries + emails + openAlerts > 0) {
+      const reads = await this.alerts.pruneAlertReads(alertsBefore);
+      if (events + deliveries + emails + openAlerts + reads > 0) {
         this.logger.log(
-          { events, deliveries, emails, openAlerts },
+          { events, deliveries, emails, openAlerts, reads },
           'Pruned bookkeeping rows',
         );
       }

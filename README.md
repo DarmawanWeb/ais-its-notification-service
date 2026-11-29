@@ -170,6 +170,7 @@ consumers and NATS drain, the delivery worker finishes its attempts and the pool
 | `alert_occurrences` | hypertable on the alert's `occurred_at`  | one row per stored `alert.raised.v1`: `alert_id`, `event_id`, `occurred_at`, `outcome` (`raised` / `merged` / `escalated`), its own `severity`, `title`, `message`, `lat`, `lon`, `related_mmsi`, `zone_id`, `method_id`, `data`, `received_at`. Partitioned by the alert's first occurrence, so it is dropped with the alert (2 years). Alerts from before 0.2.0 have no rows.                                                                                                                                                                                                                               |
 | `open_alerts`       | table                                    | `dedup_key` (PK), `alert_id`, `occurred_at`, `mmsi`: the unresolved alert of each dedup key (merge lookup by primary key, also for alerts in compressed chunks). Inserted with the alert, removed by a resolve; entries of alerts dropped by the retention policy are pruned.                                                                                                                                                                                                                                                                                                                                 |
 | `alert_read_marks`  | table                                    | `user_id`, `org_id` (active organization, `NULL` = none; unique together), `read_up_to`: the read mark of `GET /alerts/unread-count` (only moves forward).                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `alert_reads`       | table                                    | `user_id`, `org_id`, `alert_id` (unique together), `read_at`: alerts marked read by id (`POST /alerts/read` with `ids`); read while `read_at >= alerts.updated_at`. Rows the user's read mark has passed, or older than the alerts' retention, are pruned hourly.                                                                                                                                                                                                                                                                                                                                             |
 | `alert_rules`       | table                                    | `org_id`, `created_by`, `name`, `scope` (`org` = own fleet, `all` = every vessel, rules of authority organizations only), `types[]`, `domains[]`, `min_severity`, `mmsi[]`, `zone_ids[]`, `channels` jsonb `[{ type, target }]` (1–10), `locale` (`id` / `en`), `quiet_minutes`, `enabled`. Empty lists match everything.                                                                                                                                                                                                                                                                                     |
 | `webhook_keys`      | table                                    | `id` (key id, `X-AIS-ITS-Key-Id`), `rule_id` (cascade), `target`, `secret` (`whsec_…`, needed in clear to sign; never returned after creation), `created_at`; one per rule and webhook target. Channels from before 0.2.0 have none until rotated.                                                                                                                                                                                                                                                                                                                                                            |
 | `deliveries`        | table                                    | `alert_id`, `rule_id` (cascade), `channel`, `target`, `severity` (when planned), `status` (`pending` → `sending` → `sent` / `failed`; e-mail `sending` → `queued` → `sent` / `failed`), `attempts`, `error`, `payload` (alert as pushed, rule and vessel names, locale, link), `next_attempt_at`, `lease_until`, `sent_at`.                                                                                                                                                                                                                                                                                   |
@@ -187,28 +188,28 @@ All routes under `/api/v2` (gateway prefixes `/api/v2/alerts`, `/api/v2/alert-ru
 alerts and deliveries, page-based for rules); errors are RFC 9457 problem details. The OpenAPI
 document is [`openapi.json`](openapi.json) (`pnpm openapi`), served at `/openapi.json` and `/docs`.
 
-| Method   | Path                                             | Permission         | What                                                                                                                                |
-| -------- | ------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `GET`    | `/alerts`                                        | `alert:read`       | `status, type, domain, severity, mmsi, from, to, cursor, limit` — newest first                                                      |
-| `GET`    | `/alerts/summary`                                | `alert:read`       | open alerts by severity, domain and type (every registry type, 0 when none)                                                         |
-| `GET`    | `/alerts/unread-count`                           | `alert:read`       | `{ unread, readUpTo }`: open alerts stored or changed after the user's read mark in the active organization                         |
-| `POST`   | `/alerts/read`                                   | `alert:read`       | `{ upTo? }` (default and maximum now; bodiless allowed) moves the read mark forward → `{ unread, readUpTo }`                        |
-| `GET`    | `/alerts/stats/series`                           | `alert:read`       | counts per local hour / day of the first occurrence: `from, to, bucket=1h\|1d, groupBy=severity\|type\|domain, tz` + filters        |
-| `GET`    | `/alerts/export.csv`                             | `alert:read`       | the filters of `GET /alerts` as streamed CSV (headers in `Accept-Language` `id` / `en`), ≤ `ALERT_EXPORT_MAX_ROWS` rows             |
-| `GET`    | `/alerts/:id`                                    | `alert:read`       | one alert (`404 ALERT_NOT_FOUND` also for other tenants' alerts)                                                                    |
-| `GET`    | `/alerts/:id/occurrences`                        | `alert:read`       | its occurrence history, newest first: `cursor, limit` (tenancy of `GET /alerts/:id`)                                                |
-| `POST`   | `/alerts/:id/ack`                                | `alert:ack`        | open → acknowledged (idempotent; `409 ALERT_ALREADY_RESOLVED`); pushes `alert:updated`                                              |
-| `POST`   | `/alerts/:id/resolve`                            | `alert:ack`        | → resolved (idempotent); pushes `alert:updated`                                                                                     |
-| `GET`    | `/alert-rules`                                   | `alert_rule:write` | rules of the active organization (`super_admin`: all, `orgId` filter), `page, pageSize, enabled`                                    |
-| `POST`   | `/alert-rules`                                   | `alert_rule:write` | create in the active organization (`super_admin` may set `orgId`); webhook channels get their keys (secret shown once)              |
-| `GET`    | `/alert-rules/:id`                               | `alert_rule:write` | one rule (webhook channels with `keyId`)                                                                                            |
-| `PATCH`  | `/alert-rules/:id`                               | `alert_rule:write` | change (the organization cannot change); new webhook targets get keys, removed ones lose theirs                                     |
-| `POST`   | `/alert-rules/:id/channels/:index/rotate-secret` | `alert_rule:write` | new signing key of the webhook channel at `index` (secret shown once; `404 RULE_CHANNEL_NOT_FOUND`, `422 RULE_CHANNEL_NOT_WEBHOOK`) |
-| `DELETE` | `/alert-rules/:id`                               | `alert_rule:write` | delete with its delivery history and keys                                                                                           |
-| `POST`   | `/notifications/test`                            | `alert_rule:write` | `{ channel, target, locale? }` — Telegram / webhook sent at once, e-mail queued; 10 / user / 10 min; `keyId` of a webhook test      |
-| `GET`    | `/notifications/deliveries`                      | `alert_rule:write` | delivery log of the organization's rules: `ruleId, alertId, status, cursor, limit`                                                  |
-| `GET`    | `/notifications/deliveries/summary`              | `alert_rule:write` | `{ sent, failed, pending, queued, total, lastDeliveredAt, successRate }` of deliveries planned in `from, to` (30 d), `ruleId`       |
-| `GET`    | `/notifications/methodology`                     | signed-in user     | methods implemented here (spec §17)                                                                                                 |
+| Method   | Path                                             | Permission         | What                                                                                                                                                               |
+| -------- | ------------------------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET`    | `/alerts`                                        | `alert:read`       | `status, type, domain, severity, mmsi, from, to, cursor, limit` — newest first                                                                                     |
+| `GET`    | `/alerts/summary`                                | `alert:read`       | open alerts by severity, domain and type (every registry type, 0 when none)                                                                                        |
+| `GET`    | `/alerts/unread-count`                           | `alert:read`       | `{ unread, readUpTo }`: open alerts stored or changed after the user's read mark in the active organization                                                        |
+| `POST`   | `/alerts/read`                                   | `alert:read`       | `{ upTo? }` (default and maximum now; bodiless allowed) moves the read mark forward, or `{ ids }` (1–100) marks exactly those alerts read → `{ unread, readUpTo }` |
+| `GET`    | `/alerts/stats/series`                           | `alert:read`       | counts per local hour / day of the first occurrence: `from, to, bucket=1h\|1d, groupBy=severity\|type\|domain, tz` + filters                                       |
+| `GET`    | `/alerts/export.csv`                             | `alert:read`       | the filters of `GET /alerts` as streamed CSV (headers in `Accept-Language` `id` / `en`), ≤ `ALERT_EXPORT_MAX_ROWS` rows                                            |
+| `GET`    | `/alerts/:id`                                    | `alert:read`       | one alert (`404 ALERT_NOT_FOUND` also for other tenants' alerts)                                                                                                   |
+| `GET`    | `/alerts/:id/occurrences`                        | `alert:read`       | its occurrence history, newest first: `cursor, limit` (tenancy of `GET /alerts/:id`)                                                                               |
+| `POST`   | `/alerts/:id/ack`                                | `alert:ack`        | open → acknowledged (idempotent; `409 ALERT_ALREADY_RESOLVED`); pushes `alert:updated`                                                                             |
+| `POST`   | `/alerts/:id/resolve`                            | `alert:ack`        | → resolved (idempotent); pushes `alert:updated`                                                                                                                    |
+| `GET`    | `/alert-rules`                                   | `alert_rule:write` | rules of the active organization (`super_admin`: all, `orgId` filter), `page, pageSize, enabled`                                                                   |
+| `POST`   | `/alert-rules`                                   | `alert_rule:write` | create in the active organization (`super_admin` may set `orgId`); webhook channels get their keys (secret shown once)                                             |
+| `GET`    | `/alert-rules/:id`                               | `alert_rule:write` | one rule (webhook channels with `keyId`)                                                                                                                           |
+| `PATCH`  | `/alert-rules/:id`                               | `alert_rule:write` | change (the organization cannot change); new webhook targets get keys, removed ones lose theirs                                                                    |
+| `POST`   | `/alert-rules/:id/channels/:index/rotate-secret` | `alert_rule:write` | new signing key of the webhook channel at `index` (secret shown once; `404 RULE_CHANNEL_NOT_FOUND`, `422 RULE_CHANNEL_NOT_WEBHOOK`)                                |
+| `DELETE` | `/alert-rules/:id`                               | `alert_rule:write` | delete with its delivery history and keys                                                                                                                          |
+| `POST`   | `/notifications/test`                            | `alert_rule:write` | `{ channel, target, locale? }` — Telegram / webhook sent at once, e-mail queued; 10 / user / 10 min; `keyId` of a webhook test                                     |
+| `GET`    | `/notifications/deliveries`                      | `alert_rule:write` | delivery log of the organization's rules: `ruleId, alertId, status, cursor, limit`                                                                                 |
+| `GET`    | `/notifications/deliveries/summary`              | `alert_rule:write` | `{ sent, failed, pending, queued, total, lastDeliveredAt, successRate }` of deliveries planned in `from, to` (30 d), `ruleId`                                      |
+| `GET`    | `/notifications/methodology`                     | signed-in user     | methods implemented here (spec §17)                                                                                                                                |
 
 Outside the prefix: `GET /health/live`, `GET /health/ready`, `GET /metrics`, `GET /docs`,
 `GET /openapi.json`, socket.io at `/ws`.
@@ -248,14 +249,23 @@ Error codes: `ALERT_NOT_FOUND`, `ALERT_ALREADY_RESOLVED`, `ALERT_RULE_NOT_FOUND`
   texts", surveillance events).
 - **Resolution fields**: `resolvedBy` is the user, or `null` when the detector resolved the alert
   (then `resolutionEventId` is set and `resolvedAt` is the end of the condition).
+- **Realtime pushes** (`alert:raised` / `alert:updated`, contracts 0.4.2 `RealtimeAlert`) carry
+  `messageKey` / `messageParams` and the resolution members `resolvedAt`, `resolvedBy`,
+  `resolutionEventId`, `resolutionReason`, `resolutionMessageKey` and `resolutionMessageParams`
+  exactly as `AlertDto` does (`null` when not applicable), so a client needs no `GET /alerts/:id`
+  after a push; the `alert` of webhook bodies is the same object.
 - **History** (`GET /alerts/:id/occurrences`): every `alert.raised.v1` stored in the alert, with its
   own severity, texts and `data` (`outcome` `raised` / `escalated` / `merged`), cursor pages newest
   first. Detectors publish no de-escalations (the kit's emitter announces raises and escalations
   only), so the history has none. Alerts stored before 0.2.0 have no history (`occurrences` still
   counts them).
 - **Read marks**: per user **and** active organization, only moving forward. Unread = open alerts
-  visible to the user whose `updatedAt` (stored, merged or reopened) is after the mark; without a
-  mark every open alert. `upTo` lets a client mark read up to the newest alert it showed.
+  visible to the user whose `updatedAt` (stored, merged or reopened) is after the mark (without a
+  mark every open alert) and after the user last marked them read by id. `upTo` lets a client
+  mark read up to the newest alert it showed; `ids` (1–100 alert ids, not with `upTo`) marks
+  exactly the alerts a list such as the bell shows, without moving the mark over alerts it did
+  not show (ids the user cannot see are skipped). A later merge or reopen makes such an alert
+  unread again; rows the mark has passed are pruned hourly (`alert_reads`).
 - **Series** (`GET /alerts/stats/series`): `bucket` `1h` / `1d` (default), `groupBy` `severity`
   (default) / `type` / `domain`, `tz` an IANA name (default `UTC`; `Asia/Jakarta` for WIB days; UTC
   offsets are refused because PostgreSQL reads them with the opposite sign), counted by the first
@@ -291,7 +301,11 @@ the severity rose (escalations always notify); other alerts are never held back.
 outcome is the status line — the response body is never read, so a receiver that answers slowly
 or drips its body cannot hold the attempt. 2xx = sent, 408 / 429 / 5xx / network errors and
 timeouts are retried, other statuses fail for good. Loopback, private and link-local targets are refused (also after DNS resolution)
-unless `WEBHOOK_ALLOW_PRIVATE_TARGETS=true`.
+unless `WEBHOOK_ALLOW_PRIVATE_TARGETS=true`. A host name that resolves to such an address and one
+that does not resolve get the **same** error, `Webhook target is not reachable or not allowed`
+(also in `POST /notifications/test` and stored delivery errors), and are both retried, so
+tenants cannot use the channel to enumerate the deployment's internal host names; the service
+log (`Webhook target refused or not resolved`) names the host and the reason.
 
 | Header                | Value                                                                                                 |
 | --------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -406,42 +420,44 @@ is never retried; links must be absolute http(s) URLs; every value is HTML-escap
 Validated with zod at boot (`src/config.ts`); the service refuses to start on invalid values and
 prints every problem. Every variable is in [`.env.example`](.env.example).
 
-| Variable                                                                   | Default                                                  | Notes                                                                        |
-| -------------------------------------------------------------------------- | -------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `NODE_ENV`                                                                 | `development`                                            | `development` \| `test` \| `production` (production refuses the dev secrets) |
-| `SERVICE_NAME` / `SERVICE_VERSION`                                         | `notification` / package version                         | logs, metrics, event `source`                                                |
-| `HOST` / `PORT`                                                            | `0.0.0.0` / `3008`                                       | HTTP and socket.io (`/ws`)                                                   |
-| `LOG_LEVEL` / `LOG_PRETTY`                                                 | `info` / `true` in development                           | pino                                                                         |
-| `SHUTDOWN_TIMEOUT_MS`                                                      | `30000`                                                  | graceful shutdown deadline                                                   |
-| `DATABASE_URL`                                                             | `postgres://notify_svc:notify_svc@localhost:5432/aisits` |                                                                              |
-| `DATABASE_SCHEMA` / `DATABASE_POOL_MAX` / `DATABASE_STATEMENT_TIMEOUT_MS`  | `notify` / `10` / `30000`                                |                                                                              |
-| `DB_MIGRATE_ON_BOOT`                                                       | `true`                                                   | or `pnpm migrate`                                                            |
-| `NATS_URL` / `NATS_DURABLE_PREFIX`                                         | `nats://localhost:4222` / —                              | comma separated list allowed                                                 |
-| `REDIS_URL`                                                                | `redis://localhost:6379`                                 | base variable, unused (no Valkey here)                                       |
-| `AUTH_JWKS_URL` / `AUTH_ISSUER` / `AUTH_AUDIENCE`                          | auth `:3001` JWKS / `ais-its-auth` / `ais-its-api`       | access tokens of HTTP and the socket.io handshake                            |
-| `AUTH_INTERNAL_URL` / `INTERNAL_TOKEN`                                     | `http://localhost:3001` / dev token                      | base variables (no API-key routes here)                                      |
-| `CORS_ORIGINS`                                                             | `http://localhost:5173,http://localhost:8000`            | HTTP and socket.io origins                                                   |
-| `PUBLIC_BASE_URL`                                                          | `http://localhost:8000`                                  | links in notifications: `<base>/alerts?alert=<id>`                           |
-| `TRUSTED_PROXIES`                                                          | loopback, link-local, private networks                   | production: the gateway's address/CIDR only (boot warning while default)     |
-| `OTEL_EXPORTER_OTLP_ENDPOINT`                                              | —                                                        | traces (OTLP/HTTP) when set                                                  |
-| `SMTP_URL`                                                                 | `smtp://localhost:1025`                                  | Mailpit in development; `smtps://user:pass@host:465`                         |
-| `SMTP_FROM`                                                                | `AIS Maritime Intelligence <no-reply@ais-its.local>`     |                                                                              |
-| `SMTP_TIMEOUT_MS`                                                          | `30000`                                                  | connection, greeting and socket timeout; the claim of an exchange is 4 ×     |
-| `TELEGRAM_BOT_TOKEN`                                                       | —                                                        | Telegram channel disabled while unset (`422 CHANNEL_NOT_CONFIGURED`)         |
-| `TELEGRAM_API_BASE` / `TELEGRAM_TIMEOUT_MS`                                | `https://api.telegram.org` / `10000`                     | a fake API in tests                                                          |
-| `WEBHOOK_SIGNING_SECRET`                                                   | —                                                        | ≥ 16 characters; signs only webhooks from before 0.2.0 (key id `deployment`) |
-| `WEBHOOK_TIMEOUT_MS`                                                       | `10000`                                                  | total deadline of one attempt (response head)                                |
-| `WEBHOOK_ALLOW_PRIVATE_TARGETS`                                            | `false`                                                  | SSRF guard off (local development and tests only)                            |
-| `DELIVERY_MAX_ATTEMPTS`                                                    | `6`                                                      | attempts before `failed`                                                     |
-| `DELIVERY_RETRY_BASE_MS` / `DELIVERY_RETRY_MAX_MS`                         | `30000` / `3600000`                                      | backoff `base × 2^(n − 1)`, capped                                           |
-| `DELIVERY_POLL_INTERVAL_MS` / `DELIVERY_CONCURRENCY` / `DELIVERY_LEASE_MS` | `1000` / `20` / `120000`                                 | polling, attempts in flight per instance, lease (≥ 2 × longest timeout)      |
-| `REALTIME_TILE_BATCH_INTERVAL_MS` / `REALTIME_ALL_TILES_BATCH_INTERVAL_MS` | `1000` / `5000`                                          | batch windows (spec §9)                                                      |
-| `REALTIME_MAX_VESSELS`                                                     | `200000`                                                 | live vessel state kept in memory (LRU)                                       |
-| `REALTIME_MAX_VESSEL_SUBSCRIPTIONS`                                        | `100`                                                    | `vessel:<mmsi>` rooms per connection                                         |
-| `REALTIME_REAUTH_ON_TOKEN_EXPIRY`                                          | `true`                                                   | close the transport at token expiry (+30 s tolerance)                        |
-| `ALERT_EXPORT_MAX_ROWS`                                                    | `100000`                                                 | rows of one CSV export (1 … 1 000 000); more → `X-Truncated: true`           |
-| `IDEMPOTENCY_RETENTION_DAYS`                                               | `90`                                                     | processed alert and resolution envelope ids                                  |
-| `NOTIFICATION_LOG_RETENTION_DAYS`                                          | `180`                                                    | finished deliveries and e-mail log                                           |
+| Variable                                                                   | Default                                                  | Notes                                                                                                                                                                                                             |
+| -------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV`                                                                 | `development`                                            | `development` \| `test` \| `production` (production refuses the dev secrets)                                                                                                                                      |
+| `SERVICE_NAME` / `SERVICE_VERSION`                                         | `notification` / package version                         | logs, metrics, event `source`                                                                                                                                                                                     |
+| `HOST` / `PORT`                                                            | `0.0.0.0` / `3008`                                       | HTTP and socket.io (`/ws`)                                                                                                                                                                                        |
+| `LOG_LEVEL` / `LOG_PRETTY`                                                 | `info` / `true` in development                           | pino                                                                                                                                                                                                              |
+| `SHUTDOWN_TIMEOUT_MS`                                                      | `30000`                                                  | graceful shutdown deadline                                                                                                                                                                                        |
+| `DATABASE_URL`                                                             | `postgres://notify_svc:notify_svc@localhost:5432/aisits` |                                                                                                                                                                                                                   |
+| `DATABASE_SCHEMA` / `DATABASE_POOL_MAX` / `DATABASE_STATEMENT_TIMEOUT_MS`  | `notify` / `10` / `30000`                                |                                                                                                                                                                                                                   |
+| `DB_MIGRATE_ON_BOOT`                                                       | `true`                                                   | or `pnpm migrate`                                                                                                                                                                                                 |
+| `NATS_URL` / `NATS_DURABLE_PREFIX`                                         | `nats://localhost:4222` / —                              | comma separated list allowed                                                                                                                                                                                      |
+| `NATS_USER` / `NATS_PASSWORD`                                              | unset                                                    | NATS credentials (secret; or `NATS_TOKEN`, `NATS_CREDS_FILE`, `NATS_NKEY_SEED`; kit 0.3.2); production: required (warning at connect otherwise, unless `NATS_ALLOW_ANONYMOUS=true` for a bus protected otherwise) |
+| `NATS_TLS_CA_FILE`                                                         | unset                                                    | CA bundle of the NATS server certificate (`tls://` URLs with a private CA)                                                                                                                                        |
+| `REDIS_URL`                                                                | `redis://localhost:6379`                                 | base variable, unused (no Valkey here)                                                                                                                                                                            |
+| `AUTH_JWKS_URL` / `AUTH_ISSUER` / `AUTH_AUDIENCE`                          | auth `:3001` JWKS / `ais-its-auth` / `ais-its-api`       | access tokens of HTTP and the socket.io handshake                                                                                                                                                                 |
+| `AUTH_INTERNAL_URL` / `INTERNAL_TOKEN`                                     | `http://localhost:3001` / dev token                      | base variables (no API-key routes here)                                                                                                                                                                           |
+| `CORS_ORIGINS`                                                             | `http://localhost:5173,http://localhost:8000`            | HTTP and socket.io origins                                                                                                                                                                                        |
+| `PUBLIC_BASE_URL`                                                          | `http://localhost:8000`                                  | links in notifications: `<base>/alerts?alert=<id>`                                                                                                                                                                |
+| `TRUSTED_PROXIES`                                                          | loopback, link-local, private networks                   | production: the gateway's address/CIDR only (boot warning while default)                                                                                                                                          |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`                                              | —                                                        | traces (OTLP/HTTP) when set                                                                                                                                                                                       |
+| `SMTP_URL`                                                                 | `smtp://localhost:1025`                                  | Mailpit in development; `smtps://user:pass@host:465`                                                                                                                                                              |
+| `SMTP_FROM`                                                                | `AIS Maritime Intelligence <no-reply@ais-its.local>`     |                                                                                                                                                                                                                   |
+| `SMTP_TIMEOUT_MS`                                                          | `30000`                                                  | connection, greeting and socket timeout; the claim of an exchange is 4 ×                                                                                                                                          |
+| `TELEGRAM_BOT_TOKEN`                                                       | —                                                        | Telegram channel disabled while unset (`422 CHANNEL_NOT_CONFIGURED`)                                                                                                                                              |
+| `TELEGRAM_API_BASE` / `TELEGRAM_TIMEOUT_MS`                                | `https://api.telegram.org` / `10000`                     | a fake API in tests                                                                                                                                                                                               |
+| `WEBHOOK_SIGNING_SECRET`                                                   | —                                                        | ≥ 16 characters; signs only webhooks from before 0.2.0 (key id `deployment`)                                                                                                                                      |
+| `WEBHOOK_TIMEOUT_MS`                                                       | `10000`                                                  | total deadline of one attempt (response head)                                                                                                                                                                     |
+| `WEBHOOK_ALLOW_PRIVATE_TARGETS`                                            | `false`                                                  | SSRF guard off (local development and tests only)                                                                                                                                                                 |
+| `DELIVERY_MAX_ATTEMPTS`                                                    | `6`                                                      | attempts before `failed`                                                                                                                                                                                          |
+| `DELIVERY_RETRY_BASE_MS` / `DELIVERY_RETRY_MAX_MS`                         | `30000` / `3600000`                                      | backoff `base × 2^(n − 1)`, capped                                                                                                                                                                                |
+| `DELIVERY_POLL_INTERVAL_MS` / `DELIVERY_CONCURRENCY` / `DELIVERY_LEASE_MS` | `1000` / `20` / `120000`                                 | polling, attempts in flight per instance, lease (≥ 2 × longest timeout)                                                                                                                                           |
+| `REALTIME_TILE_BATCH_INTERVAL_MS` / `REALTIME_ALL_TILES_BATCH_INTERVAL_MS` | `1000` / `5000`                                          | batch windows (spec §9)                                                                                                                                                                                           |
+| `REALTIME_MAX_VESSELS`                                                     | `200000`                                                 | live vessel state kept in memory (LRU)                                                                                                                                                                            |
+| `REALTIME_MAX_VESSEL_SUBSCRIPTIONS`                                        | `100`                                                    | `vessel:<mmsi>` rooms per connection                                                                                                                                                                              |
+| `REALTIME_REAUTH_ON_TOKEN_EXPIRY`                                          | `true`                                                   | close the transport at token expiry (+30 s tolerance)                                                                                                                                                             |
+| `ALERT_EXPORT_MAX_ROWS`                                                    | `100000`                                                 | rows of one CSV export (1 … 1 000 000); more → `X-Truncated: true`                                                                                                                                                |
+| `IDEMPOTENCY_RETENTION_DAYS`                                               | `90`                                                     | processed alert and resolution envelope ids                                                                                                                                                                       |
+| `NOTIFICATION_LOG_RETENTION_DAYS`                                          | `180`                                                    | finished deliveries and e-mail log                                                                                                                                                                                |
 
 ## Local development
 
@@ -511,11 +527,15 @@ pnpm openapi     # regenerate openapi.json (no infrastructure needed); CI runs o
   - `resolutions` (two instances sharing the durable consumers): a raise then its resolution
     resolves the inbox alert once (resolved by the system at `resolvedAt`, reason / event id /
     texts in `GET /alerts/:id`, no delivery, a duplicate delivery is a no-op, the next raise opens
-    a new alert); a resolution older than a merged occurrence is ignored, a later one resolves;
+    a new alert); the same resolution announced again (same event id, kit 0.3.1 K6) after the
+    next occurrence opened a new alert is a duplicate and leaves that alert open, also without
+    its idempotency record; a resolution older than a merged occurrence is ignored, a later one resolves;
     `alert:updated` of a REST acknowledgement (bodiless JSON `POST`) and of a resolution reaches
     sockets on the other instance;
   - `inbox-api`: occurrence history (cursor, invalid keys → `null` texts, tenancy), read marks
-    (per user, never backwards, unread again after a merge, bodiless `POST`), series (WIB days,
+    (per user, never backwards, unread again after a merge, bodiless `POST`; `ids` marks exactly
+    those alerts, skips other tenants', is pruned once the mark passes it, 400 for empty, invalid,
+    more than 100 ids or `ids` with `upTo`), series (WIB days,
     empty buckets, tenancy, first and last bucket clipped to the range with totals matching
     `GET /alerts`, the cap counted on the buckets returned, invalid `tz` / bucket count), CSV export (headers by language, formula
     cells, filters validated, the row limit with `X-Truncated`);
@@ -602,7 +622,9 @@ pnpm openapi     # regenerate openapi.json (no infrastructure needed); CI runs o
   - _Deliveries stay `pending`_: look at `deliveries.error` / `next_attempt_at`
     (`GET /api/v2/notifications/deliveries?status=pending`); `CHANNEL_NOT_CONFIGURED` means the
     bot token is missing on this deployment; `no signing key` means a webhook channel from before
-    0.2.0 without `WEBHOOK_SIGNING_SECRET`: rotate its secret; `Webhook unreachable: ETIMEDOUT`
+    0.2.0 without `WEBHOOK_SIGNING_SECRET`: rotate its secret; `Webhook target is not reachable
+or not allowed` means the host resolves to a blocked address or does not resolve (the log line
+    `Webhook target refused or not resolved` says which); `Webhook unreachable: ETIMEDOUT`
     means the receiver did not answer within `WEBHOOK_TIMEOUT_MS` (it holds one of the
     `DELIVERY_CONCURRENCY` slots at most that long, other deliveries go on).
   - _Alert e-mails stay `queued`_: the hourly housekeeping queues an alert e-mail again when its
@@ -676,7 +698,7 @@ resolution <id> waits for it`): normal after a redelivered raise or while replic
 
 ## Legacy parity
 
-The MVP (`/home/user/seemp-ref/be-legacy`, `fe-legacy`) had none of this service's features, so
+The MVP (API `ais-its-mvp-api`, `legacy/be` of the central repository, and web app `fe-legacy`, tag `mvp-final` of `ais-its-web`) had none of this service's features, so
 there is no numerical parity to keep:
 
 - **No alert inbox or deliveries.** EWS and navstatus-anomaly "alerts" were computed in the
@@ -723,3 +745,8 @@ traceable through `@method` tags and listed with their catalog entries by
 
 Conventional commits (commitlint), lint-staged on commit (Husky). CI runs format, lint, typecheck,
 unit and integration tests, build, the `openapi.json` freshness check and the image build.
+
+## License
+
+Private License ([LICENSE](LICENSE)); `package.json` declares `UNLICENSED`. Use and modification
+are restricted to authorized users only.
